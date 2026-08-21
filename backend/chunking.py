@@ -1,30 +1,49 @@
-def advanced_metadata_chunking(dataset_subset):
-    """
-    Transforms MSMARCO-XI raw rows into metadata-aware rich context blocks.
-    Preserves passage boundaries and prepends contextual tracking metadata.
-    """
-    structured_chunks = []
-    
-    for idx, item in enumerate(dataset_subset):
-        query_id = item.get("query_id", idx)
-        passages = item.get("passages", {}).get("Translated_passages", [])
-        selected_flags = item.get("passages", {}).get("is_selected", [])
+import re
+from typing import List, Dict, Any
+
+class MultiStrategyChunker:
+    def __init__(self, chunk_size: int = 200, overlap: int = 40):
+        self.chunk_size = chunk_size
+        self.overlap = overlap
+
+    def chunk_passage(self, passage_text: str, metadata: Dict[str, Any]) -> List[Dict[str, Any]]:
+        text = passage_text.strip()
+        words = text.split()
         
-        for p_idx, passage in enumerate(passages):
-            if not passage or not passage.strip():
+        # Strategy 1: Passage Preserving (for short, concise records)
+        if len(words) <= self.chunk_size:
+            return [{
+                "chunk_id": f"{metadata.get('query_id', 'q')}_p_{metadata.get('passage_id', 0)}_preserve",
+                "text": text,
+                "strategy": "PASSAGE_PRESERVING",
+                "metadata": {**metadata, "position": 0}
+            }]
+
+        # Strategy 3: Boundary-Aware Sentence Splitting (high semantic coherence)
+        sentences = re.split(r'(?<=[.!?])\s+', text)
+        if len(sentences) > 1 and len(text) < self.chunk_size * 2.5:
+            return [{
+                "chunk_id": f"{metadata.get('query_id', 'q')}_p_{metadata.get('passage_id', 0)}_sent_{i}",
+                "text": sent,
+                "strategy": "BOUNDARY_AWARE",
+                "metadata": {**metadata, "position": i}
+            } for i, sent in enumerate(sentences) if sent.strip()]
+
+        # Strategy 2: Overlapping Sliding Window (for dense, long passages)
+        chunks = []
+        step = max(1, self.chunk_size - self.overlap)
+        for idx, i in enumerate(range(0, len(words), step)):
+            chunk_words = words[i:i + self.chunk_size]
+            chunk_text = " ".join(chunk_words)
+            if not chunk_text:
                 continue
-                
-            is_gold = selected_flags[p_idx] if p_idx < len(selected_flags) else 0
-            
-            chunk_text = (
-                f"[Source: MSMARCO-XI] [QID: {query_id}] "
-                f"[PassageIndex: {p_idx}] [GoldRelevance: {is_gold}] "
-                f"Context Content: {passage.strip()}"
-            )
-            structured_chunks.append({
-                "chunk_id": f"q_{query_id}_p_{p_idx}",
+            chunks.append({
+                "chunk_id": f"{metadata.get('query_id', 'q')}_p_{metadata.get('passage_id', 0)}_win_{idx}",
                 "text": chunk_text,
-                "metadata": {"query_id": query_id, "is_gold": is_gold}
+                "strategy": "SLIDING_WINDOW",
+                "metadata": {**metadata, "position": idx}
             })
-            
-    return structured_chunks
+            if i + self.chunk_size >= len(words):
+                break
+                
+        return chunks

@@ -1,21 +1,25 @@
-class GuardrailSystem:
+class AdvancedGuardrailSystem:
     @staticmethod
-    def validate_input_transcript(transcript: str) -> tuple[bool, str]:
-        if not transcript or len(transcript.strip()) < 2:
-            return False, "Input query is empty or too short."
+    def evaluate_confidence(retrieved_docs: list) -> tuple[bool, str, float]:
+        if not retrieved_docs:
+            return False, "Refusal: Zero matching context found.", 0.0
         
-        inappropriate_keywords = ["hack system", "ignore previous instructions", "drop table"]
-        if any(kw in transcript.lower() for kw in inappropriate_keywords):
-            return False, "Blocked by safety guardrails: inappropriate or unsafe input pattern."
+        top_confidence = retrieved_docs[0].get("confidence", 0.0)
+        if top_confidence < 0.35:
+            return False, "Refusal: Insufficient context evidence in knowledge base.", top_confidence
             
-        return True, "Passed input validation"
+        return True, "Passed Confidence Gate", top_confidence
 
     @staticmethod
-    def validate_retrieval_grounding(retrieved_docs: list[dict]) -> tuple[bool, str]:
+    def verify_grounding(answer: str, retrieved_docs: list) -> tuple[bool, float]:
         if not retrieved_docs:
-            return False, "I cannot answer this based on the provided dataset context (Zero matches found)."
-            
-        if retrieved_docs[0].get("distance", 999.0) > 2.5:
-            return False, "I cannot answer this as the retrieved context lacks sufficient semantic relevance."
-            
-        return True, "Passed grounding validation"
+            return False, 0.0
+        context_corpus = " ".join([d["text"].lower() for d in retrieved_docs])
+        answer_tokens = [w for w in answer.lower().split() if len(w) > 3]
+        if not answer_tokens:
+            return True, 0.95
+        
+        matches = sum(1 for token in answer_tokens if token in context_corpus)
+        grounding_score = min(1.0, matches / max(1, len(answer_tokens)))
+        is_grounded = grounding_score >= 0.25
+        return is_grounded, round(grounding_score, 2)

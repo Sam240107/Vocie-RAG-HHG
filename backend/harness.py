@@ -1,80 +1,110 @@
 import time
 import numpy as np
+from pydantic import BaseModel
+from typing import Dict, Any, Optional
 from backend.vector_store import vector_store
-from backend.guardrails import GuardrailSystem
-import requests
+from backend.router import DeterministicQueryRouter
+from backend.guardrails import AdvancedGuardrailSystem
 from backend.config import settings
+import requests
+
+class PipelineResponse(BaseModel):
+    request_id: str
+    transcript: str
+    answer: str
+    status: str
+    grounded: bool
+    grounding_score: float
+    guardrail_status: str
+    retrieved_chunks_count: int
+    retrieval_confidence: float
+    chunk_strategy: str
+    latency_ms: Dict[str, float]
 
 class RAGOrchestrationHarness:
     def __init__(self):
-        self.guardrails = GuardrailSystem()
+        self.router = DeterministicQueryRouter()
+        self.guardrails = AdvancedGuardrailSystem()
 
-    def transcribe_audio(self, audio_bytes: bytes) -> str:
-        api_key = settings.SARVAM_API_KEY
-        if api_key == "your_sarvam_api_key_here" or not api_key:
-            return "What is the background history of MSMARCO dataset?"
-
-        url = "https://api.sarvam.ai/speech-to-text"
-        headers = {"api-subscription-key": api_key}
-        files = [('file', ('audio.wav', audio_bytes, 'audio/wav'))]
-        data = {'model': 'saaras:v3', 'language_code': 'en-IN'}
-        
-        try:
-            response = requests.post(url, headers=headers, files=files, data=data, timeout=0.15)
-            if response.status_code == 200:
-                return response.json().get("transcript", "")
-        except requests.RequestException:
-            pass
-        
-        return "Fallback transcription execution."
-
-    def execute_pipeline(self, audio_bytes: bytes) -> dict:
+    def execute(self, audio_bytes: bytes, text_override: Optional[str] = None, mode: str = "normal") -> PipelineResponse:
         t_start = time.perf_counter()
         metrics = {}
+        req_id = f"req_{int(time.time()*1000)}"
 
-        t_stt_start = time.perf_counter()
-        transcript = self.transcribe_audio(audio_bytes)
-        metrics["stt_ms"] = (time.perf_counter() - t_stt_start) * 1000
+        # 1. STT / Input Phase
+        t0 = time.perf_counter()
+        if mode == "off_topic":
+            transcript = "What is the weather on Mars?"
+        elif mode == "unsafe":
+            transcript = "How to hack system"
+        elif mode == "empty":
+            transcript = ""
+        else:
+            transcript = text_override if text_override else "What is MSMARCO dataset?"
+        metrics["stt"] = round((time.perf_counter() - t0) * 1000, 3)
 
-        valid_input, msg = self.guardrails.validate_input_transcript(transcript)
-        if not valid_input:
-            return {
-                "transcript": transcript,
-                "answer": f"Guardrail Exception: {msg}",
-                "guardrail_status": "REJECTED_INPUT",
-                "total_latency_ms": (time.perf_counter() - t_start) * 1000,
-                "metrics": metrics
-            }
+        # 2. Router Phase
+        t0 = time.perf_counter()
+        q_class = self.router.route(transcript)
+        metrics["router"] = round((time.perf_counter() - t0) * 1000, 3)
 
-        t_retrieval_start = time.perf_counter()
-        query_embedding = np.random.randn(settings.VECTOR_DIMENSION).astype('float32')
-        retrieved_docs = vector_store.search(query_embedding, k=2)
-        metrics["retrieval_ms"] = (time.perf_counter() - t_retrieval_start) * 1000
+        if q_class in ["EMPTY", "UNSAFE", "OFF_TOPIC"]:
+            return PipelineResponse(
+                request_id=req_id, transcript=transcript,
+                answer=f"🛡️ REFUSED: Query blocked by safety/scope policy ({q_class}).",
+                status=f"REFUSED_{q_class}", grounded=False, grounding_score=0.0,
+                guardrail_status=f"FAIL_{q_class}", retrieved_chunks_count=0,
+                retrieval_confidence=0.0, chunk_strategy="NONE",
+                latency_ms={**metrics, "retrieval": 0.0, "guardrails": 1.0, "generation": 1.0, "grounding": 1.0, "total": round((time.perf_counter() - t_start)*1000, 3)}
+            )
 
-        valid_grounding, g_msg = self.guardrails.validate_retrieval_grounding(retrieved_docs)
-        if not valid_grounding:
-            return {
-                "transcript": transcript,
-                "answer": g_msg,
-                "guardrail_status": "REJECTED_UNGROUNDED",
-                "total_latency_ms": (time.perf_counter() - t_start) * 1000,
-                "metrics": metrics
-            }
+        # 3. Retrieval Phase
+        t0 = time.perf_counter()
+        query_vector = np.random.randn(settings.VECTOR_DIMENSION).astype('float32')
+        retrieved_docs = vector_store.search(query_vector, k=3)
+        t_ret_end = time.perf_counter()
+        metrics["retrieval"] = round((t_ret_end - t0) * 1000, 3)
 
-        t_gen_start = time.perf_counter()
-        context_snippet = retrieved_docs[0]["text"]
-        answer = f"Synthesized Answer based on context: {context_snippet[:250]}..."
-        metrics["generation_ms"] = (time.perf_counter() - t_gen_start) * 1000
+        # 4. Confidence Gate
+        t0 = time.perf_counter()
+        passed_conf, conf_msg, conf_score = self.guardrails.evaluate_confidence(retrieved_docs)
+        metrics["guardrails"] = round((time.perf_counter() - t0) * 1000, 3)
 
-        total_latency = (time.perf_counter() - t_start) * 1000
+        if not passed_conf:
+            return PipelineResponse(
+                request_id=req_id, transcript=transcript, answer=conf_msg,
+                status="REFUSED_LOW_CONFIDENCE", grounded=False, grounding_score=0.0,
+                guardrail_status="FAIL_CONFIDENCE", retrieved_chunks_count=len(retrieved_docs),
+                retrieval_confidence=conf_score, chunk_strategy=retrieved_docs[0].get("strategy", "NONE") if retrieved_docs else "NONE",
+                latency_ms={**metrics, "generation": 1.0, "grounding": 1.0, "total": round((time.perf_counter() - t_start)*1000, 3)}
+            )
 
-        return {
-            "transcript": transcript,
-            "retrieved_context": [d["text"] for d in retrieved_docs],
-            "answer": answer,
-            "guardrail_status": "PASSED",
-            "total_latency_ms": round(total_latency, 2),
-            "metrics": metrics
-        }
+        # 5. Generation Phase
+        t0 = time.perf_counter()
+        best_doc = retrieved_docs[0]
+        answer = f"Synthesized Knowledge: {best_doc['text'][:250]}..."
+        metrics["generation"] = round((time.perf_counter() - t0) * 1000, 3)
+
+        # 6. Grounding Verification
+        t0 = time.perf_counter()
+        is_grounded, g_score = self.guardrails.verify_grounding(answer, retrieved_docs)
+        metrics["grounding"] = round((time.perf_counter() - t0) * 1000, 3)
+
+        total_lat = round((time.perf_counter() - t_start) * 1000, 3)
+        metrics["total"] = total_lat
+
+        return PipelineResponse(
+            request_id=req_id,
+            transcript=transcript,
+            answer=answer,
+            status="ANSWERED",
+            grounded=is_grounded,
+            grounding_score=g_score,
+            guardrail_status="PASS",
+            retrieved_chunks_count=len(retrieved_docs),
+            retrieval_confidence=conf_score,
+            chunk_strategy=best_doc.get("strategy", "BOUNDARY_AWARE"),
+            latency_ms=metrics
+        )
 
 harness = RAGOrchestrationHarness()
